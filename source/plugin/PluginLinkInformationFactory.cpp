@@ -124,8 +124,15 @@ PluginLinkInformationFactory::load(const PluginData &pluginData) {
 
     uint32_t totalSize = 0;
 
-    uint32_t text_size = 0;
-    uint32_t data_size = 0;
+    // The sections are placed at "base + (address - region start)". The required size is the end of the last
+    // section of each region, the alignment of the base has to be the biggest alignment of the region.
+    uint32_t text_size  = 0;
+    uint32_t data_size  = 0;
+    uint32_t text_align = 1;
+    uint32_t data_align = 1;
+
+    // Bigger alignments are most likely broken plugins and would waste a lot of memory.
+    constexpr uint32_t MAX_SECTION_ALIGNMENT = 0x100000;
 
     for (uint32_t i = 0; i < sec_num; ++i) {
         section *psec = reader.sections[i];
@@ -135,14 +142,22 @@ PluginLinkInformationFactory::load(const PluginData &pluginData) {
 
         if ((psec->get_type() == SHT_PROGBITS || psec->get_type() == SHT_NOBITS) && (psec->get_flags() & SHF_ALLOC)) {
             uint32_t sectionSize = psec->get_size();
+            uint32_t align       = std::max<uint32_t>(psec->get_addr_align(), 1);
             auto address         = (uint32_t) psec->get_address();
-            if ((address >= 0x02000000) && address < 0x10000000) {
-                text_size += sectionSize + psec->get_addr_align();
-            } else if ((address >= 0x10000000) && address < 0xC0000000) {
-                data_size += sectionSize + psec->get_addr_align();
+            if ((align & (align - 1)) != 0 || align > MAX_SECTION_ALIGNMENT) {
+                DEBUG_FUNCTION_LINE_ERR("Unsupported alignment %08X for section %s", align, psec->get_name().c_str());
+                return std::nullopt;
             }
-            if (psec->get_name().starts_with(".wups.")) {
-                data_size += sectionSize + psec->get_addr_align();
+            if (address + sectionSize < address) {
+                DEBUG_FUNCTION_LINE_ERR("Section %s overflows the address space", psec->get_name().c_str());
+                return std::nullopt;
+            }
+            if ((address >= 0x02000000) && address < 0x10000000) {
+                text_size  = std::max(text_size, address + sectionSize - 0x02000000);
+                text_align = std::max(text_align, align);
+            } else if ((address >= 0x10000000) && address < 0xC0000000) {
+                data_size  = std::max(data_size, address + sectionSize - 0x10000000);
+                data_align = std::max(data_align, align);
             }
         }
     }
@@ -160,7 +175,7 @@ PluginLinkInformationFactory::load(const PluginData &pluginData) {
 
     // We have to have the .text section and trampolines as close as possible in memory
     // Lets create a shared memory pool for both of them
-    HeapMemoryFixedSizePool textAndTrampDataPool({text_size, trampDataSize});
+    HeapMemoryFixedSizePool textAndTrampDataPool({{text_size, text_align}, {trampDataSize}});
     if (!textAndTrampDataPool) {
         DEBUG_FUNCTION_LINE_ERR("Failed to alloc memory for the .text section (%d bytes) and tramp data (%d bytes)", text_size, trampDataSize);
         return std::nullopt;
@@ -174,7 +189,7 @@ PluginLinkInformationFactory::load(const PluginData &pluginData) {
     std::span trampolineList(static_cast<relocation_trampoline_entry_t *>(tramp_data.data()), expectedTramps);
 
     // For .data create a separate memory pool with just one try.
-    HeapMemoryFixedSizePool dataHeapPool({data_size});
+    HeapMemoryFixedSizePool dataHeapPool({{data_size, data_align}});
     if (!dataHeapPool) {
         DEBUG_FUNCTION_LINE_ERR("Failed to alloc memory for the .data section (%d bytes)", data_size);
         return std::nullopt;
@@ -196,7 +211,7 @@ PluginLinkInformationFactory::load(const PluginData &pluginData) {
                 destination -= 0x02000000;
                 destinations[psec->get_index()] = (uint8_t *) text_data.data();
 
-                if (destination + sectionSize > (uint32_t) text_data.data() + text_size) {
+                if (destination + sectionSize > (uint32_t) text_data.data() + text_data.size()) {
                     DEBUG_FUNCTION_LINE_ERR("Tried to overflow .text buffer. %08X > %08X", destination + sectionSize, (uint32_t) text_data.data() + text_data.size());
                     return std::nullopt;
                 } else if (destination < (uint32_t) text_data.data()) {
@@ -212,7 +227,7 @@ PluginLinkInformationFactory::load(const PluginData &pluginData) {
                     DEBUG_FUNCTION_LINE_ERR("Tried to overflow .data buffer. %08X > %08X", destination + sectionSize, (uint32_t) data_data.data() + data_data.size());
                     return std::nullopt;
                 } else if (destination < (uint32_t) data_data.data()) {
-                    DEBUG_FUNCTION_LINE_ERR("Tried to underflow .data buffer. %08X < %08X", destination, (uint32_t) text_data.data());
+                    DEBUG_FUNCTION_LINE_ERR("Tried to underflow .data buffer. %08X < %08X", destination, (uint32_t) data_data.data());
                     return std::nullopt;
                 }
             } else if (address >= 0xC0000000) {
@@ -226,8 +241,8 @@ PluginLinkInformationFactory::load(const PluginData &pluginData) {
             const char *p = psec->get_data();
 
             uint32_t address_align = psec->get_addr_align();
-            if ((destination & (address_align - 1)) != 0) {
-                DEBUG_FUNCTION_LINE_WARN("Address not aligned: %08X %08X", destination, address_align);
+            if (address_align > 1 && (destination & (address_align - 1)) != 0) {
+                DEBUG_FUNCTION_LINE_ERR("Address not aligned: %08X %08X", destination, address_align);
                 return std::nullopt;
             }
 
@@ -411,8 +426,19 @@ bool PluginLinkInformationFactory::addImportRelocationData(PluginLinkInformation
                     return false;
                 }
 
+                // The offset is relative to the start of the region the section is located in.
+                auto adjusted_offset = (uint32_t) offset;
+                if ((adjusted_offset >= 0x02000000) && adjusted_offset < 0x10000000) {
+                    adjusted_offset -= 0x02000000;
+                } else if ((adjusted_offset >= 0x10000000) && adjusted_offset < 0xC0000000) {
+                    adjusted_offset -= 0x10000000;
+                } else {
+                    DEBUG_FUNCTION_LINE_ERR("Unhandled relocation offset %08X for %s", adjusted_offset, sym_name.c_str());
+                    return false;
+                }
+
                 pluginInfo.addRelocationData(RelocationData(type,
-                                                            offset - 0x02000000,
+                                                            adjusted_offset,
                                                             addend,
                                                             (void *) (destinations[section_index]),
                                                             sym_name,

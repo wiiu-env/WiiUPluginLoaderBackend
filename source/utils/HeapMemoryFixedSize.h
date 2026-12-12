@@ -8,6 +8,11 @@
 
 class HeapMemoryFixedSizePool {
 public:
+    struct MemorySegmentRequest {
+        size_t size;
+        size_t align = 0x40; // has to be a power of 2. Values below 0x40 will be rounded up to 0x40
+    };
+
     class MemorySegmentInfo {
     public:
         MemorySegmentInfo(void *data, size_t size);
@@ -21,8 +26,8 @@ public:
     };
     HeapMemoryFixedSizePool();
 
-    HeapMemoryFixedSizePool(std::initializer_list<size_t> segmentSizes);
-    HeapMemoryFixedSizePool(std::span<const std::size_t> segmentSizes);
+    HeapMemoryFixedSizePool(std::initializer_list<MemorySegmentRequest> segments);
+    HeapMemoryFixedSizePool(std::span<const MemorySegmentRequest> segments);
 
     // Delete the copy constructor and copy assignment operator
     HeapMemoryFixedSizePool(const HeapMemoryFixedSizePool &) = delete;

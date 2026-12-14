@@ -36,6 +36,16 @@
 using namespace ELFIO;
 
 namespace {
+    bool isLoadableSection(const section *psec) {
+        if (!psec) {
+            return false;
+        }
+        if (psec->get_type() == 0x80000002 || psec->get_name() == ".wut_load_bounds") {
+            return false;
+        }
+        return (psec->get_type() == SHT_PROGBITS || psec->get_type() == SHT_NOBITS) && (psec->get_flags() & SHF_ALLOC);
+    }
+
     bool predictRequiredTrampolineCount(const elfio &reader, uint32_t &outTrampCount) {
         Elf_Word symbol = 0;
         Elf64_Addr offset;
@@ -50,7 +60,7 @@ namespace {
         unsigned char other;
 
         for (const auto &parentSec : reader.sections) {
-            if ((parentSec->get_type() == SHT_PROGBITS || parentSec->get_type() == SHT_NOBITS) && (parentSec->get_flags() & SHF_ALLOC)) {
+            if (isLoadableSection(parentSec.get())) {
                 for (const auto &psec : reader.sections) {
                     if (psec->get_info() == parentSec->get_info()) {
                         const relocation_section_accessor rel(reader, psec.get());
@@ -134,31 +144,28 @@ PluginLinkInformationFactory::load(const PluginData &pluginData) {
     // Bigger alignments are most likely broken plugins and would waste a lot of memory.
     constexpr uint32_t MAX_SECTION_ALIGNMENT = 0x100000;
 
-    for (uint32_t i = 0; i < sec_num; ++i) {
-        section *psec = reader.sections[i];
-        if (psec->get_type() == 0x80000002) {
+    for (const auto &psec : reader.sections) {
+        if (!isLoadableSection(psec.get())) {
             continue;
         }
 
-        if ((psec->get_type() == SHT_PROGBITS || psec->get_type() == SHT_NOBITS) && (psec->get_flags() & SHF_ALLOC)) {
-            uint32_t sectionSize = psec->get_size();
-            uint32_t align       = std::max<uint32_t>(psec->get_addr_align(), 1);
-            auto address         = (uint32_t) psec->get_address();
-            if ((align & (align - 1)) != 0 || align > MAX_SECTION_ALIGNMENT) {
-                DEBUG_FUNCTION_LINE_ERR("Unsupported alignment %08X for section %s", align, psec->get_name().c_str());
-                return std::nullopt;
-            }
-            if (address + sectionSize < address) {
-                DEBUG_FUNCTION_LINE_ERR("Section %s overflows the address space", psec->get_name().c_str());
-                return std::nullopt;
-            }
-            if ((address >= 0x02000000) && address < 0x10000000) {
-                text_size  = std::max(text_size, address + sectionSize - 0x02000000);
-                text_align = std::max(text_align, align);
-            } else if ((address >= 0x10000000) && address < 0xC0000000) {
-                data_size  = std::max(data_size, address + sectionSize - 0x10000000);
-                data_align = std::max(data_align, align);
-            }
+        uint32_t sectionSize = psec->get_size();
+        uint32_t align       = std::max<uint32_t>(psec->get_addr_align(), 1);
+        auto address         = (uint32_t) psec->get_address();
+        if ((align & (align - 1)) != 0 || align > MAX_SECTION_ALIGNMENT) {
+            DEBUG_FUNCTION_LINE_ERR("Unsupported alignment %08X for section %s", align, psec->get_name().c_str());
+            return std::nullopt;
+        }
+        if (address + sectionSize < address) {
+            DEBUG_FUNCTION_LINE_ERR("Section %s overflows the address space", psec->get_name().c_str());
+            return std::nullopt;
+        }
+        if ((address >= 0x02000000) && address < 0x10000000) {
+            text_size  = std::max(text_size, address + sectionSize - 0x02000000);
+            text_align = std::max(text_align, align);
+        } else if ((address >= 0x10000000) && address < 0xC0000000) {
+            data_size  = std::max(data_size, address + sectionSize - 0x10000000);
+            data_align = std::max(data_align, align);
         }
     }
 
@@ -197,82 +204,80 @@ PluginLinkInformationFactory::load(const PluginData &pluginData) {
     const auto &data_data = dataHeapPool[0];
 
     for (const auto &psec : reader.sections) {
-        if (psec->get_type() == 0x80000002 || psec->get_name() == ".wut_load_bounds") {
+        if (!isLoadableSection(psec.get())) {
             continue;
         }
 
-        if ((psec->get_type() == SHT_PROGBITS || psec->get_type() == SHT_NOBITS) && (psec->get_flags() & SHF_ALLOC)) {
-            uint32_t sectionSize = psec->get_size();
-            auto address         = (uint32_t) psec->get_address();
+        uint32_t sectionSize = psec->get_size();
+        auto address         = (uint32_t) psec->get_address();
 
-            uint32_t destination = address;
-            if ((address >= 0x02000000) && address < 0x10000000) {
-                destination += (uint32_t) text_data.data();
-                destination -= 0x02000000;
-                destinations[psec->get_index()] = (uint8_t *) text_data.data();
+        uint32_t destination = address;
+        if ((address >= 0x02000000) && address < 0x10000000) {
+            destination += (uint32_t) text_data.data();
+            destination -= 0x02000000;
+            destinations[psec->get_index()] = (uint8_t *) text_data.data();
 
-                if (destination + sectionSize > (uint32_t) text_data.data() + text_data.size()) {
-                    DEBUG_FUNCTION_LINE_ERR("Tried to overflow .text buffer. %08X > %08X", destination + sectionSize, (uint32_t) text_data.data() + text_data.size());
-                    return std::nullopt;
-                } else if (destination < (uint32_t) text_data.data()) {
-                    DEBUG_FUNCTION_LINE_ERR("Tried to underflow .text buffer. %08X < %08X", destination, (uint32_t) text_data.data());
-                    return std::nullopt;
-                }
-            } else if ((address >= 0x10000000) && address < 0xC0000000) {
-                destination += (uint32_t) data_data.data();
-                destination -= 0x10000000;
-                destinations[psec->get_index()] = (uint8_t *) data_data.data();
-
-                if (destination + sectionSize > (uint32_t) data_data.data() + data_data.size()) {
-                    DEBUG_FUNCTION_LINE_ERR("Tried to overflow .data buffer. %08X > %08X", destination + sectionSize, (uint32_t) data_data.data() + data_data.size());
-                    return std::nullopt;
-                } else if (destination < (uint32_t) data_data.data()) {
-                    DEBUG_FUNCTION_LINE_ERR("Tried to underflow .data buffer. %08X < %08X", destination, (uint32_t) data_data.data());
-                    return std::nullopt;
-                }
-            } else if (address >= 0xC0000000) {
-                DEBUG_FUNCTION_LINE_ERR("Loading section from 0xC0000000 is NOT supported");
+            if (destination + sectionSize > (uint32_t) text_data.data() + text_data.size()) {
+                DEBUG_FUNCTION_LINE_ERR("Tried to overflow .text buffer. %08X > %08X", destination + sectionSize, (uint32_t) text_data.data() + text_data.size());
                 return std::nullopt;
-            } else {
-                DEBUG_FUNCTION_LINE_ERR("Unhandled case");
+            } else if (destination < (uint32_t) text_data.data()) {
+                DEBUG_FUNCTION_LINE_ERR("Tried to underflow .text buffer. %08X < %08X", destination, (uint32_t) text_data.data());
                 return std::nullopt;
             }
+        } else if ((address >= 0x10000000) && address < 0xC0000000) {
+            destination += (uint32_t) data_data.data();
+            destination -= 0x10000000;
+            destinations[psec->get_index()] = (uint8_t *) data_data.data();
 
-            const char *p = psec->get_data();
-
-            uint32_t address_align = psec->get_addr_align();
-            if (address_align > 1 && (destination & (address_align - 1)) != 0) {
-                DEBUG_FUNCTION_LINE_ERR("Address not aligned: %08X %08X", destination, address_align);
+            if (destination + sectionSize > (uint32_t) data_data.data() + data_data.size()) {
+                DEBUG_FUNCTION_LINE_ERR("Tried to overflow .data buffer. %08X > %08X", destination + sectionSize, (uint32_t) data_data.data() + data_data.size());
+                return std::nullopt;
+            } else if (destination < (uint32_t) data_data.data()) {
+                DEBUG_FUNCTION_LINE_ERR("Tried to underflow .data buffer. %08X < %08X", destination, (uint32_t) data_data.data());
                 return std::nullopt;
             }
-
-            if (psec->get_type() == SHT_NOBITS) {
-                DEBUG_FUNCTION_LINE_VERBOSE("memset section %s %08X to 0 (%d bytes)", psec->get_name().c_str(), destination, sectionSize);
-                memset((void *) destination, 0, sectionSize);
-            } else if (psec->get_type() == SHT_PROGBITS) {
-                DEBUG_FUNCTION_LINE_VERBOSE("Copy section %s %p -> %08X (%d bytes)", psec->get_name().c_str(), p, destination, sectionSize);
-                memcpy((void *) destination, p, sectionSize);
-            }
-            pluginInfo.addSectionInfo(SectionInfo(psec->get_name(), destination, sectionSize));
-            DEBUG_FUNCTION_LINE_VERBOSE("Saved %s section info. Location: %08X size: %08X", psec->get_name().c_str(), destination, sectionSize);
-
-            totalSize += sectionSize;
-
-            DCFlushRange((void *) destination, sectionSize);
-            ICInvalidateRange((void *) destination, sectionSize);
+        } else if (address >= 0xC0000000) {
+            DEBUG_FUNCTION_LINE_ERR("Loading section from 0xC0000000 is NOT supported");
+            return std::nullopt;
+        } else {
+            DEBUG_FUNCTION_LINE_ERR("Unhandled case");
+            return std::nullopt;
         }
+
+        const char *p = psec->get_data();
+
+        uint32_t address_align = psec->get_addr_align();
+        if (address_align > 1 && (destination & (address_align - 1)) != 0) {
+            DEBUG_FUNCTION_LINE_ERR("Address not aligned: %08X %08X", destination, address_align);
+            return std::nullopt;
+        }
+
+        if (psec->get_type() == SHT_NOBITS) {
+            DEBUG_FUNCTION_LINE_VERBOSE("memset section %s %08X to 0 (%d bytes)", psec->get_name().c_str(), destination, sectionSize);
+            memset((void *) destination, 0, sectionSize);
+        } else if (psec->get_type() == SHT_PROGBITS) {
+            DEBUG_FUNCTION_LINE_VERBOSE("Copy section %s %p -> %08X (%d bytes)", psec->get_name().c_str(), p, destination, sectionSize);
+            memcpy((void *) destination, p, sectionSize);
+        }
+        pluginInfo.addSectionInfo(SectionInfo(psec->get_name(), destination, sectionSize));
+        DEBUG_FUNCTION_LINE_VERBOSE("Saved %s section info. Location: %08X size: %08X", psec->get_name().c_str(), destination, sectionSize);
+
+        totalSize += sectionSize;
+
+        DCFlushRange((void *) destination, sectionSize);
+        ICInvalidateRange((void *) destination, sectionSize);
     }
 
+    for (const auto &psec : reader.sections) {
+        if (!isLoadableSection(psec.get())) {
+            continue;
+        }
 
-    for (uint32_t i = 0; i < sec_num; ++i) {
-        section *psec = reader.sections[i];
-        if (psec && (psec->get_type() == SHT_PROGBITS || psec->get_type() == SHT_NOBITS) && (psec->get_flags() & SHF_ALLOC)) {
-            DEBUG_FUNCTION_LINE_VERBOSE("Linking (%d)... %s at %p", i, psec->get_name().c_str(), destinations[psec->get_index()]);
+        DEBUG_FUNCTION_LINE_VERBOSE("Linking (%d)... %s at %p", psec->get_index(), psec->get_name().c_str(), destinations[psec->get_index()]);
 
-            if (!linkSection(reader, psec->get_index(), (uint32_t) destinations[psec->get_index()], (uint32_t) text_data.data(), (uint32_t) data_data.data(), trampolineList)) {
-                DEBUG_FUNCTION_LINE_ERR("linkSection failed");
-                return std::nullopt;
-            }
+        if (!linkSection(reader, psec->get_index(), (uint32_t) destinations[psec->get_index()], (uint32_t) text_data.data(), (uint32_t) data_data.data(), trampolineList)) {
+            DEBUG_FUNCTION_LINE_ERR("linkSection failed");
+            return std::nullopt;
         }
     }
 

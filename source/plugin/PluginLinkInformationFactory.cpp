@@ -33,6 +33,8 @@
 
 #include <coreinit/cache.h>
 
+#include <algorithm>
+
 using namespace ELFIO;
 
 namespace {
@@ -391,6 +393,10 @@ bool PluginLinkInformationFactory::addImportRelocationData(PluginLinkInformation
 
     for (const auto &psec : reader.sections) {
         if (psec->get_type() == SHT_RELA || psec->get_type() == SHT_REL) {
+            // Sections that are not loaded have no destination, their relocations must be ignored.
+            if (!isLoadableSection(reader.sections[psec->get_info()])) {
+                continue;
+            }
             DEBUG_FUNCTION_LINE_VERBOSE("Found relocation section %s", psec->get_name().c_str());
             relocation_section_accessor rel(reader, psec.get());
             for (uint32_t j = 0; j < (uint32_t) rel.get_entries_num(); ++j) {
